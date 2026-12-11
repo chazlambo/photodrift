@@ -1,12 +1,19 @@
 # Photodrift
 
-Turn a folder of photos into a slow, parallax **drifting backdrop** video — the kind of ambient, layered motion you'd want behind end credits or on an idle screen. Photos float down the frame at different sizes and speeds, then it exports to a clean MP4.
+Turn a folder of photos into a slideshow video and export it as a clean MP4. There are two styles, chosen at the top of the panel:
+
+- **Drift**: a slow, parallax drifting backdrop, the kind of ambient, layered motion you'd want behind end credits or on an idle screen. Photos float down the frame at different sizes and speeds.
+- **Magazine**: pages of photo collages on pale paper, modelled on the Magazine theme in Apple Photos' slideshows. Each page holds 1 to 6 photos; on a page change the old page fades away and the new photos land one at a time in reading order.
 
 **Everything runs in your browser.** Your photos are never uploaded anywhere — there is no server, no account, and no storage. The MP4 is encoded locally with [ffmpeg.wasm](https://ffmpegwasm.netlify.app/).
 
 ## Features
 
 - Live, WYSIWYG preview — the canvas you tune is the exact frame that gets exported
+- Magazine: photos per page, time per page, a title on the first page, paper colour, margins and gaps. **Layouts** is either *Original* (the theme's fixed boxes, which crop photos to fit) or *Fit photos* (the same page shapes, with each box sized from its photo so much less is cropped). Beyond the original: slide and rise page changes, an optional slow zoom inside each photo, and a **Layout variation** slider to re-roll the pages
+- **Emphasis per photo**: click a photo's ★ to step through *biggest spot on its page*, *half the page* and *the whole page* (Magazine); in Drift a starred photo stays on top, large and slow
+- **Order**: photos are grouped twice: into *moments* by when they were taken, and inside each moment into sets that look alike (same colours in the same places, same palette, same brightness and amount of detail). Magazine keeps a look-alike set on one page and gives each moment its own pages. *By time* shows the moments in the order they happened; *Moments mixed* keeps the groups but shuffles the moments; *Shuffle* mixes everything; *My order* is whatever you drag. The date comes from the camera's EXIF data where the file has it, else the file's date. The look comparison is about colour and composition, not what is in the picture: it does not recognise people or objects
+- **Music**: add a song and it plays with the preview and is put in the MP4 (faded out at the end). The beat is detected in the browser; Magazine can change pages on the beat, with photos landing on half beats, and can stretch the show to the length of the song
 - Tunable drift: count on screen, average time on screen, parallax depth, size range, spread, corner radius, shadow, edge fade, tilt, background, vignette
 - Drag-to-reorder thumbnails, plus an **In order / Shuffle** toggle
 - One-click **MP4 export**, rendered frame-by-frame (no real-time screen recording, no dropped frames)
@@ -52,17 +59,22 @@ Note that cross-origin isolation can affect loading of other cross-origin resour
 ### Tips & limits
 
 - The first export downloads the ~25 MB ffmpeg engine (cached afterward).
-- Frames are held in memory during encoding, so very long videos (many minutes) can hit WebAssembly's memory ceiling. Keep clips reasonable, or lower the export FPS in `js/config.js`.
+- Frames are held in memory during encoding, so very long videos (many minutes) can hit WebAssembly's memory ceiling. Keep clips reasonable, or lower the frame rate under Export.
 
 ## Project layout
 
 ```
 index.html              # shell + loads ffmpeg.wasm (UMD) from CDN
 css/styles.css          # styling
-js/config.js            # dimensions, defaults, control schema, placeholders
-js/sim.js               # deterministic particle simulation + canvas drawing
+js/config.js            # dimensions, shared settings, placeholders
+js/draw.js              # drawing helpers shared by the styles
+js/photoinfo.js         # date taken (EXIF), colour fingerprint, grouping into moments
+js/beats.js             # tempo and beat detection for an added song
+js/styles/index.js      # the list of styles
+js/styles/drift.js      # Drift: particle simulation + drawing, its settings and controls
+js/styles/magazine.js   # Magazine: page layouts, page changes, its settings and controls
 js/render.js            # ffmpeg.wasm MP4 export
-js/app.js               # preview loop, controls, thumbnails, export wiring
+js/app.js               # style picker, preview loop, controls, thumbnails, export wiring
 .github/workflows/      # GitHub Pages auto-deploy
 ```
 

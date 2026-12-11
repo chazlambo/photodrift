@@ -1,4 +1,7 @@
-import { LOGW, LOGH } from './config.js';
+import { LOGW, LOGH } from '../config.js';
+import { mulberry32, clamp, roundRectPath, drawItem } from '../draw.js';
+
+// The Drift style: photos float down the frame at different depths.
 
 // Placement avoids letting any photo stay covered by more than this fraction of
 // its area for much of its time on screen. Lower = stricter (photos kept clearer),
@@ -15,42 +18,7 @@ const SPEED_NUDGES = [1, 0.85, 1.18];
 // deliberately slow so they linger as hero shots. FEATURE_SLOW > 1 = longer on screen.
 const FEATURE_SLOW = 1.6;
 
-// Small seedable RNG so an export is reproducible.
-function mulberry32(a){
-  return function(){
-    a |= 0; a = a + 0x6D2B79F5 | 0;
-    let t = Math.imul(a ^ a >>> 15, 1 | a);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-}
-
-function clamp(v,a,b){ return v < a ? a : v > b ? b : v; }
-
-function roundRectPath(ctx,x,y,w,h,r){
-  r = Math.min(r, w/2, h/2);
-  if (ctx.roundRect){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); return; }
-  ctx.beginPath();
-  ctx.moveTo(x+r,y);
-  ctx.arcTo(x+w,y,x+w,y+h,r);
-  ctx.arcTo(x+w,y+h,x,y+h,r);
-  ctx.arcTo(x,y+h,x,y,r);
-  ctx.arcTo(x,y,x+w,y,r);
-  ctx.closePath();
-}
-
-// draw an image with object-fit: cover into (dx,dy,dw,dh)
-function drawCover(ctx,img,dx,dy,dw,dh){
-  const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-  if (!iw || !ih) return;
-  const ir = iw/ih, dr = dw/dh;
-  let sx,sy,sw,sh;
-  if (ir > dr){ sh = ih; sw = ih*dr; sx = (iw-sw)/2; sy = 0; }
-  else        { sw = iw; sh = iw/dr; sx = 0; sy = (ih-sh)/2; }
-  ctx.drawImage(img, sx,sy,sw,sh, dx,dy,dw,dh);
-}
-
-export class Simulation {
+class DriftEngine {
   // params: live params object (preview) or a snapshot (export)
   // getSet: () => array of image descriptors {placeholder|imgEl,w,h,aspect,...}
   // finite: true for export (each photo shown once, then ends)
@@ -341,20 +309,7 @@ export class Simulation {
 
     roundRectPath(ctx, -p.w/2, -p.h/2, p.w, p.h, P.radius);
     ctx.clip();
-    const item = p.item;
-    if (item.placeholder){
-      const grad = ctx.createLinearGradient(-p.w/2,-p.h/2,p.w/2,p.h/2);
-      grad.addColorStop(0, item.c[0]); grad.addColorStop(1, item.c[1]);
-      ctx.fillStyle = grad;
-      ctx.fillRect(-p.w/2,-p.h/2,p.w,p.h);
-      ctx.globalAlpha = clamp(p.opacity,0,1)*0.5;
-      ctx.fillStyle = '#fff';
-      ctx.font = `${Math.round(p.h*0.18)}px "DM Mono", monospace`;
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(String(item.n).padStart(2,'0'), 0, 0);
-    } else if (item.imgEl){
-      drawCover(ctx, item.imgEl, -p.w/2, -p.h/2, p.w, p.h);
-    }
+    drawItem(ctx, p.item, -p.w/2, -p.h/2, p.w, p.h);
     ctx.restore();
   }
 
@@ -383,4 +338,68 @@ export class Simulation {
       ctx.fillRect(0,0,LOGW,LOGH);
     }
   }
+
+  // ---- hooks the app calls on every style ----
+  onParam(key){
+    if (key === 'density') this.ensureCount();
+    else if (GEOMETRY_KEYS.has(key)) this.refresh();
+  }
+  status(){ return `on screen <b>${this.onScreenCount()}</b>`; }
 }
+
+// which params change spawn geometry vs. are read live at draw time
+const GEOMETRY_KEYS = new Set(['timeOn','depth','spread','minSize','maxSize','tilt']);
+
+const seconds = (set, P) => (set.length / Math.max(1,P.density)) * P.timeOn + P.timeOn;
+
+export const drift = {
+  id: 'drift',
+  name: 'Drift',
+  blurb: 'photos float down',
+  // Tuned defaults (matches the look dialed in during design).
+  defaults: {
+    density: 3,        // photos drifting at once
+    timeOn: 15,        // avg seconds a photo is on screen
+    depth: 0.6,        // parallax strength (near = faster, far = slower)
+    spread: 100,       // % of width used horizontally
+    minSize: 50,       // smallest photo, % of frame height
+    maxSize: 80,       // largest photo, % of frame height
+    imgOpacity: 100,   // flat photo opacity %
+    radius: 10,        // corner radius (px in logical space)
+    shadow: 60,        // drop-shadow strength %
+    fade: 12,          // edge fade-in/out zone, % of height
+    tilt: 0,           // max random tilt in degrees
+    bg: '#070708',     // background colour
+    vignette: false,   // darkened edges
+  },
+  // Control schema -> the panel sliders/toggles are generated from this.
+  controls: [
+    { group: 'Motion' },
+    { key: 'density',    label: 'Photos on screen at once', min: 1,  max: 16,  step: 1,    fmt: v => v },
+    { key: 'timeOn',     label: 'Avg time on screen',       min: 3,  max: 25,  step: 0.5,  fmt: v => v.toFixed(1) + 's' },
+    { key: 'depth',      label: 'Parallax depth',           min: 0,  max: 1,   step: 0.05, fmt: v => v.toFixed(2) },
+    { key: 'spread',     label: 'Horizontal spread',        min: 20, max: 100, step: 1,    fmt: v => Math.round(v) + '%' },
+
+    { group: 'Size & Look' },
+    { key: 'minSize',    label: 'Min size',   min: 6, max: 100, step: 1, fmt: v => Math.round(v) + '%', notAbove: 'maxSize' },
+    { key: 'maxSize',    label: 'Max size',   min: 6, max: 100, step: 1, fmt: v => Math.round(v) + '%', notBelow: 'minSize' },
+    { key: 'imgOpacity', label: 'Photo opacity', min: 40, max: 100, step: 1, fmt: v => Math.round(v) + '%' },
+    { key: 'radius',     label: 'Corner radius', min: 0, max: 48, step: 1, fmt: v => Math.round(v) + 'px' },
+    { key: 'shadow',     label: 'Shadow',        min: 0, max: 100, step: 1, fmt: v => Math.round(v) + '%' },
+    { key: 'fade',       label: 'Edge fade',     min: 0, max: 35, step: 1, fmt: v => Math.round(v) + '%' },
+    { key: 'tilt',       label: 'Subtle tilt',   min: 0, max: 8,  step: 0.5, fmt: v => v + '°' },
+
+    { group: 'Background' },
+    { key: 'bg',       label: 'Background colour', type: 'color' },
+    { key: 'vignette', label: 'Vignette',          type: 'toggle' },
+  ],
+  // what the ★ on a photo cycles through
+  levels: ['★ always on top, large & slow'],
+  create: opts => new DriftEngine(opts),
+  // length of the video in seconds, and the note under it
+  estimate: seconds,
+  summary: (set, P) => `${set.length} photo${set.length!==1?'s':''}, each shown once · ${Math.round(P.density)} at a time`,
+  // Export stops when the engine says it is done; this is only the safety cap.
+  // +timeOn covers the staggered black-screen lead-in (photos drop in over ~timeOn).
+  cap: (set, P) => (seconds(set, P) + P.timeOn) * 1.5,
+};

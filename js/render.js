@@ -1,5 +1,4 @@
 import { LOGW, LOGH } from './config.js';
-import { Simulation } from './sim.js';
 
 // Single-thread core: no SharedArrayBuffer / cross-origin-isolation needed,
 // so this works on plain static hosting (GitHub Pages). Swap to core-mt + a
@@ -71,23 +70,21 @@ async function loadFFmpeg(onLog){
 
 /**
  * Render an MP4 entirely in-browser.
+ * @param {object} style  the slideshow style (js/styles/), which makes the engine
  * @param {object} params  snapshot of the look settings
  * @param {function} getSet  returns the current image set
  * @param {function} onProgress  (0..1, phaseLabel)
+ * @param {object} [song]  { bytes: Uint8Array, ext } to lay under the video; faded out at the end
  * @returns {Promise<Blob>} an MP4 blob
  */
-export async function renderMP4(params, getSet, onProgress){
+export async function renderMP4(style, params, getSet, onProgress, song){
   cancelFlag = false;
   const fps = params.fps || 30;
   const P = { ...params };
 
-  // estimate length the same way the UI does, plus a safety tail
-  const n = getSet().length;
-  const estimate = (n / Math.max(1,P.density)) * P.timeOn + P.timeOn;
-  // +timeOn covers the staggered black-screen lead-in (photos drop in over
-  // ~timeOn at the start). The frame loop still breaks early on allDone(), so
-  // this larger cap only matters as a safety net — it never wastes frames.
-  const maxFrames = Math.ceil((estimate + P.timeOn) * 1.5 * fps);
+  // The frame loop stops when the engine says it is done; the style's cap is only
+  // a safety net, so a larger one never wastes frames.
+  const maxFrames = Math.ceil(style.cap(getSet(), P) * fps);
 
   const ff = await loadFFmpeg();
   onProgress(0.02, 'Preparing…');
@@ -96,7 +93,8 @@ export async function renderMP4(params, getSet, onProgress){
   canvas.width = LOGW; canvas.height = LOGH;
   const ctx = canvas.getContext('2d');
 
-  const sim = new Simulation({ params: P, getSet, finite: true, seed: (Date.now() & 0xffffff) || 1 });
+  // a style with a fixed seed (Magazine) exports exactly the pages the preview shows
+  const sim = style.create({ params: P, getSet, finite: true, seed: style.seed || (Date.now() & 0xffffff) || 1 });
 
   // ---- phase 1: draw frames into ffmpeg's virtual filesystem ----
   let f = 0;
@@ -120,9 +118,15 @@ export async function renderMP4(params, getSet, onProgress){
     if (progress >= 0 && progress <= 1) onProgress(0.6 + progress*0.38, 'Encoding MP4…');
   });
 
+  const seconds = frameCount / fps;
+  const songFile = song ? `song.${/^[a-z0-9]{1,5}$/.test(song.ext) ? song.ext : 'mp3'}` : null;
+  // a copy, because handing bytes to the ffmpeg worker empties the array they came from
+  if (songFile) await ff.writeFile(songFile, song.bytes.slice());
   await ff.exec([
     '-framerate', String(fps),
     '-i', 'f%05d.jpg',
+    ...(songFile ? ['-i', songFile, '-map', '0:v', '-map', '1:a', '-c:a', 'aac', '-b:a', '192k',
+      '-af', `afade=t=out:st=${Math.max(0, seconds - 1.5).toFixed(2)}:d=1.5`, '-t', seconds.toFixed(3)] : []),
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
     '-preset', 'veryfast',
@@ -139,6 +143,7 @@ export async function renderMP4(params, getSet, onProgress){
   try {
     for (let i=0;i<frameCount;i++) await ff.deleteFile(`f${String(i).padStart(5,'0')}.jpg`);
     await ff.deleteFile('out.mp4');
+    if (songFile) await ff.deleteFile(songFile);
   } catch (e) { /* non-fatal */ }
 
   onProgress(1, 'Done');
