@@ -1,6 +1,7 @@
 import { LOGW, LOGH } from '../config.js';
 import { mulberry32, clamp, roundRectPath, aspectOf, drawItem, shuffled, ease } from '../draw.js';
 import { lookDistance } from '../photoinfo.js';
+import { fitBox, paperLeft } from '../focus.js';
 
 // The Magazine style: pages of photo collages on pale paper, modelled on the
 // Magazine theme in Apple Photos' slideshows. Measured from screen recordings of
@@ -162,14 +163,40 @@ class MagazineEngine {
       i += n; last = n;
     }
 
+    // "Whole pages only for photos I chose": a photo can end up alone on a page without being asked to
+    // (one plain photo left between featured ones, a half-page photo with nobody to share with, or
+    // "fewest on a page" set to 1). Give each of those company from the page before or after, keeping
+    // the order. Only a photo set to "the whole page" stays alone, unless there is truly nobody to join.
+    if (P.soloChosen !== false){
+      const chosen = g => g.ids.length === 1 && (set[g.ids[0]].level || 0) === 3;
+      for (let k = 0; k < groups.length; k++){
+        const g = groups[k];
+        if (g.ids.length !== 1 || chosen(g)) continue;
+        const half = (set[g.ids[0]].level || 0) === 2, prev = groups[k - 1], next = groups[k + 1];
+        if (!half && prev && prev.kind === 'page' && prev.ids.length < 6){ prev.ids.push(g.ids[0]); groups.splice(k--, 1); }
+        else if (!half && prev && prev.kind === 'half' && prev.ids.length < 4){ prev.ids.push(g.ids[0]); groups.splice(k--, 1); }
+        else if (!half && next && next.kind === 'page' && next.ids.length < 6){ next.ids.unshift(g.ids[0]); groups.splice(k--, 1); }
+        else if (!half && next && next.kind === 'half' && next.ids.length < 4){ next.ids.splice(1, 0, g.ids[0]); groups.splice(k--, 1); }   // after the half-page photo, which leads
+        else if (next && next.kind === 'page' && next.ids.length >= 3){ g.ids.push(next.ids.shift()); g.kind = half ? 'half' : 'page'; }
+        else if (prev && prev.kind === 'page' && prev.ids.length >= 3){
+          const moved = prev.ids.pop();
+          if (half) g.ids.push(moved); else g.ids.unshift(moved);          // a half-page photo leads its page
+          g.kind = half ? 'half' : 'page';
+        }
+      }
+    }
+
     const m = P.margin, g = P.gap;
     const area = { x: m, y: m, w: LOGW - 2*m, h: LOGH - 2*m };
     const fit = P.layouts === 'fit';
     let prevShape = -1, halves = 0;
+    const smart = P.smartCrop !== false;
     // try every shape (and, when fitting, a few orders of the photos) and keep the best
-    const arrange = (items, rect) => {
+    // `forced` = { items, si }: the owner's own order and shape for this page (see editPage). The search
+    // still runs on the page as it would have been, so the pages after it come out the same as before.
+    const arrange = (items, rect, forced) => {
       const a = items.map(aspectOf), n = items.length;
-      if (n === 1) return { items, cells: [{ ...rect }] };
+      if (n === 1) return { items: forced ? forced.items : items, cells: [{ ...rect }], si: 0 };
       let best = null;
       SHAPES[n].forEach((shape, si) => {
         const orders = [items.map((_, k) => k)];
@@ -186,28 +213,66 @@ class MagazineEngine {
           order.forEach((k, pos) => {                               // a starred photo gets the biggest box
             if (items[k].level === 1 && areas[pos] < big * 0.98) cost += 0.5;
           });
+          // a box that would cut into people has to shrink and show paper: prefer shapes where it need not
+          if (smart) cost += order.reduce((sum, k, pos) => sum + paperLeft(cells[pos], items[k]), 0) / n * 0.9;
           cost += rng() * (fit ? 0.03 : 0.25);
           if (!best || cost < best.cost) best = { cost, cells, order, si };
         }
       });
       prevShape = best.si;
-      return { items: best.order.map(k => items[k]), cells: best.cells };
+      if (forced){
+        const si = ((forced.si % SHAPES[n].length) + SHAPES[n].length) % SHAPES[n].length, cells = [];
+        layout(SHAPES[n][si], rect.x, rect.y, rect.w, rect.h, g, forced.items.map(aspectOf), fit, cells);
+        return { items: forced.items, cells, si };
+      }
+      return { items: best.order.map(k => items[k]), cells: best.cells, si: best.si };
     };
+    // a page is known by the photos on it, so an edit stays with them while the grouping stays the same
+    const edits = P.pageEdits || {};
+    const keyOf = items => items.every(im => im.uid != null) ? items.map(im => im.uid).sort((p, q) => p - q).join('.') : null;
     this.pages = groups.map((group, pi) => {
       const items = group.ids.map(id => set[id]);
-      if (group.kind === 'full' && items[0].level >= 2) return { items, cells: [{ ...area }], n: pi };
-      if (items.length === 1) return { items, cells: [this.single(area, aspectOf(items[0]), fit)], n: pi };
+      const key = keyOf(items), ed = key && edits[key];
+      if (group.kind === 'full' && items[0].level >= 2) return { items, cells: [{ ...area }], n: pi, key };
+      if (items.length === 1) return { items, cells: [this.single(area, aspectOf(items[0]), fit)], n: pi, key };
+      let mine = null;                                      // the owner's order for this page, if they made one
+      if (ed && ed.order.length === items.length){
+        const by = new Map(items.map(im => [im.uid, im])), re = ed.order.map(u => by.get(u));
+        if (re.every(Boolean)) mine = re;
+      }
+      const tag = { n: pi, key, edited: !!mine };
       if (group.kind === 'half'){
         // the chosen photo fills one half; a very wide one takes the top or bottom half
         const wide = aspectOf(items[0]) > 2.3, first = halves++ % 2 === 0;
         const half = wide ? { w: area.w, h: (area.h - g) / 2 } : { w: (area.w - g) / 2, h: area.h };
-        const mine = { x: area.x + (!wide && !first ? half.w + g : 0), y: area.y + (wide && !first ? half.h + g : 0), ...half };
+        const lead = { x: area.x + (!wide && !first ? half.w + g : 0), y: area.y + (wide && !first ? half.h + g : 0), ...half };
         const rest = { x: area.x + (!wide && first ? half.w + g : 0), y: area.y + (wide && first ? half.h + g : 0), ...half };
-        const others = arrange(items.slice(1), rest);
-        return { items: [items[0], ...others.items], cells: [mine, ...others.cells], n: pi };
+        const others = arrange(items.slice(1), rest, mine && { items: mine.slice(1), si: ed.si });
+        return { items: [(mine || items)[0], ...others.items], cells: [lead, ...others.cells], si: others.si, ...tag };
       }
-      return { ...arrange(items, area), n: pi };
+      return { ...arrange(items, area, mine && { items: mine, si: ed.si }), ...tag };
     });
+
+    // No crop cuts into people: a box whose shape would, takes the nearest shape that does not, inside
+    // the place the layout gave it (fitBox in js/focus.js). Photos not looked at yet are left as they are.
+    if (smart) for (const page of this.pages) page.cells = page.cells.map((c, k) => fitBox(c, page.items[k]));
+
+    // The owner's own order of the pages (movePage): pageOrder lists page keys. Pages it names come in
+    // that order; a page it does not know (the grouping changed since) follows the page it came after.
+    const want = P.pageOrder;
+    if (want && want.length){
+      const rank = new Map(want.map((k, i) => [k, i]));
+      const known = this.pages.filter(p => rank.has(p.key)).sort((p, q) => rank.get(p.key) - rank.get(q.key));
+      const out = known.slice();
+      this.pages.forEach((p, i) => {
+        if (rank.has(p.key)) return;
+        const before = this.pages[i - 1];
+        out.splice(before ? out.indexOf(before) + 1 : 0, 0, p);
+      });
+      this.moved = out.some((p, i) => p !== this.pages[i]);
+      this.pages = out;
+      this.pages.forEach((p, i) => { p.n = i; });
+    } else this.moved = false;
 
     // reveal order = reading order: rows from the top, each from the left
     for (const page of this.pages){
@@ -236,26 +301,50 @@ class MagazineEngine {
   // pages can change on its beats and the show can be stretched to its length.
   schedule(){
     const P = this.P, n = this.pages.length;
-    const song = P.song && P.song.beats && P.song.beats.length > 8 ? P.song : null;
+    // P.song is all the music: one song, or several one after another as `parts` (each with its own
+    // beats and the time it starts at)
+    const parts = !P.song ? [] : P.song.parts || [{ ...P.song, start: 0 }];
+    const synced = parts.length && parts.every(p => p.beats && p.beats.length > 8);
     let T = Math.max(1.5, P.pageTime);
     if (P.song && P.fitSong && n) T = Math.max(1.5, (P.song.duration - this.endFade) / n);
-    this.stagger = 0;
+    this.stag = [];                                        // per page: the gap between photos landing
     this.starts = [];
-    if (song && P.beatSync && n > 1){
-      const per = song.period;
-      let step = Math.max(1, Math.round(T / per));                  // beats per page
-      if (step >= 7) step = Math.round(step / 4) * 4; else if (step >= 3) step = Math.round(step / 2) * 2;
-      // beat k of the song, carried on at the same spacing once the detected beats run out
-      const beat = k => k < song.beats.length ? song.beats[k] : song.beats[song.beats.length - 1] + (k - song.beats.length + 1) * per;
-      // the first change: the first bar line at least most of a page in
-      let k = song.bar || 0;
-      while (beat(k) < Math.max(2, step * per * 0.7)) k += step >= 4 ? 4 : 1;
-      // a photo is half faded in 0.4 s after its page begins, so begin that much before the beat
-      this.starts.push(0);
-      for (let pg = 1; pg < n; pg++, k += step) this.starts.push(beat(k) - 0.4);
-      this.endAt = beat(k) - 0.4;
+    if (synced && P.beatSync && n > 1){
+      // every beat of the music on one line, from each song's first bar line. A song's beats carry on at
+      // its own spacing once the detected ones run out (the last song's for as long as the photos need).
+      const far = P.song.duration + n * T * 2 + 60, grid = [];
+      parts.forEach((p, pi) => {
+        const until = pi + 1 < parts.length ? parts[pi + 1].start - p.period * 0.5 : far;
+        const beat = k => k < p.beats.length ? p.beats[k] : p.beats[p.beats.length - 1] + (k - p.beats.length + 1) * p.period;
+        for (let k = p.bar || 0; p.start + beat(k) < until; k++) grid.push({ t: p.start + beat(k), per: p.period, part: pi });
+      });
+      const stepFor = per => {                                        // beats per page
+        let step = Math.max(1, Math.round(T / per));
+        if (step >= 7) step = Math.round(step / 4) * 4; else if (step >= 3) step = Math.round(step / 2) * 2;
+        return step;
+      };
+      const at = i => grid[Math.min(i, grid.length - 1)];
       // photos land on half beats (quarter beats when the song is slow)
-      this.stagger = per / 2 > 0.4 ? per / 4 : per / 2 < 0.13 ? per : per / 2;
+      const stagFor = per => per / 2 > 0.4 ? per / 4 : per / 2 < 0.13 ? per : per / 2;
+      // the first change: the first bar line at least most of a page in
+      let i = 0, step = stepFor(at(0).per);
+      while (i < grid.length - 1 && at(i).t < Math.max(2, step * at(i).per * 0.7)) i += step >= 4 ? 4 : 1;
+      // a photo is half faded in 0.4 s after its page begins, so begin that much before the beat
+      this.starts.push(0); this.stag.push(stagFor(at(0).per));
+      for (let pg = 1; pg < n; pg++){
+        const here = at(i);
+        this.starts.push(here.t - 0.4); this.stag.push(stagFor(here.per));
+        step = stepFor(here.per);
+        let j = i + step;
+        if (at(j).part !== here.part){
+          // the next song begins inside this page: turn the page on its first bar line (or a later one,
+          // so this page is not cut short)
+          j = grid.findIndex(b => b.part === at(j).part);
+          while (j < grid.length - 1 && at(j).t - here.t < T * 0.55) j += 4;
+        }
+        i = j;
+      }
+      this.endAt = at(i).t - 0.4;
     } else {
       for (let pg = 0; pg < n; pg++) this.starts.push(pg * T);
       this.endAt = n * T;
@@ -263,7 +352,8 @@ class MagazineEngine {
     if (P.song && P.fitSong && n) this.endAt = Math.max(this.endAt, P.song.duration - this.endFade);
   }
   get endFade(){ return 1.2; }
-  duration(){ return this.endAt + (this.finite ? this.endFade : 0); }
+  // the show closes on black; the preview shows that too, then starts again
+  duration(){ return this.endAt + this.endFade; }
   pageAt(t){
     let i = 0;
     while (i + 1 < this.starts.length && this.starts[i + 1] <= t) i++;
@@ -272,12 +362,58 @@ class MagazineEngine {
   lengthOf(i){ return (i + 1 < this.starts.length ? this.starts[i + 1] : this.endAt) - this.starts[i]; }
   step(dt){
     this.t += dt;
-    if (!this.finite && this.endAt > 0) this.t %= this.endAt;
+    if (!this.finite && this.endAt > 0) this.t %= this.duration();
   }
   allDone(){ return this.finite && this.t >= this.duration(); }
   status(){
     const n = this.pages.length;
     return `page <b>${n ? this.pageAt(this.t) + 1 : 0}</b> of ${n}`;
+  }
+
+  // ---- the owner's own arrangement of a page ----
+  // Kept in the settings as pageEdits[key] = { order: [photo uids, in box order], si: shape number }, so
+  // the export (which gets a copy of the settings) draws the same thing. Photos stay on their page;
+  // only who sits in which box, and which shape the boxes make, changes.
+  editPage(i, change){
+    const page = this.pages[i];
+    if (!page || !page.key || page.items.length < 2) return false;
+    const edit = { order: page.items.map(im => im.uid), si: page.si || 0 };
+    change(edit);
+    (this.P.pageEdits = this.P.pageEdits || {})[page.key] = edit;
+    this.build();
+    return true;
+  }
+  // put page i where page j is; the pages between move along
+  movePage(i, j){
+    const n = this.pages.length;
+    if (i === j || i < 0 || j < 0 || i >= n || j >= n || this.pages.some(p => !p.key)) return false;
+    const order = this.pages.map(p => p.key);
+    order.splice(j, 0, order.splice(i, 1)[0]);
+    this.P.pageOrder = order;
+    this.build();
+    return true;
+  }
+  resetOrder(){ if (!this.moved) return false; this.P.pageOrder = null; this.build(); return true; }
+  swapOnPage(i, a, b){ return a !== b && this.editPage(i, e => { const t = e.order[a]; e.order[a] = e.order[b]; e.order[b] = t; }); }
+  nextLayout(i){ return this.editPage(i, e => { e.si++; }); }
+  resetPage(i){
+    const page = this.pages[i];
+    if (!page || !page.key || !(this.P.pageEdits || {})[page.key]) return false;
+    delete this.P.pageEdits[page.key];
+    this.build();
+    return true;
+  }
+  // one page with every photo landed, for arranging it
+  drawStill(ctx, i){
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = this.P.paper;
+    ctx.fillRect(0, 0, LOGW, LOGH);
+    if (this.pages[i]) this.drawPage(ctx, this.pages[i], Math.max(3, this.lengthOf(i) * 0.6), -1);
+  }
+  // which box of page i is under a point of the 1920x1080 frame (-1 = none)
+  boxAt(i, x, y){
+    const page = this.pages[i];
+    return page ? page.cells.findIndex(c => x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h) : -1;
   }
 
   // ---- drawing ----
@@ -291,11 +427,11 @@ class MagazineEngine {
     const i = this.pageAt(this.t);
     const local = this.t - this.starts[i];              // seconds into this page
     const OUT = 0.45;                                   // old page leaving
-    const pi = i > 0 ? i - 1 : (this.finite ? -1 : pages.length - 1);
+    const pi = i - 1;                                   // nothing leaves under the first page: the show ended on black
     if (pi >= 0 && local < OUT && pages.length > 1) this.drawPage(ctx, pages[pi], this.lengthOf(pi) + local, local / OUT);
     this.drawPage(ctx, pages[i], local, -1);
 
-    if (this.finite){                                   // close on black
+    {                                                   // close on black
       const left = this.duration() - this.t;
       if (left < this.endFade){
         ctx.globalAlpha = clamp(1 - left / this.endFade, 0, 1);
@@ -310,7 +446,7 @@ class MagazineEngine {
   // else 0..1 through its exit.
   drawPage(ctx, page, age, leaving){
     const P = this.P, n = page.cells.length, T = this.lengthOf(page.n);
-    const stagger = this.stagger || Math.min(0.22, 1.3 / n), each = 0.55, first = 0.18;
+    const stagger = this.stag[page.n] || Math.min(0.22, 1.3 / n), each = 0.55, first = 0.18;
     const dir = page.n % 2 ? -1 : 1;
     let pageAlpha = 1, shiftX = 0, shiftY = 0;
     if (leaving >= 0){
@@ -360,7 +496,7 @@ class MagazineEngine {
   // Bold capitals at the bottom right of the first page's biggest photo.
   drawTitle(ctx, page, age, pageAlpha, shiftX, shiftY){
     const P = this.P, n = page.cells.length;
-    const appear = clamp((age - 0.18 - (this.stagger || Math.min(0.22, 1.3 / n)) * n - 0.2) / 0.7, 0, 1);
+    const appear = clamp((age - 0.18 - (this.stag[page.n] || Math.min(0.22, 1.3 / n)) * n - 0.2) / 0.7, 0, 1);
     if (appear <= 0) return;
     let host = page.cells[0];
     for (const c of page.cells){
@@ -399,11 +535,18 @@ class MagazineEngine {
 }
 
 // params that change which photos share a page or where the boxes are
-const LAYOUT_KEYS = new Set(['minPer','maxPer','layouts','margin','gap','variation','pageTime','song','beatSync','fitSong']);
+const LAYOUT_KEYS = new Set(['minPer','maxPer','soloChosen','smartCrop','layouts','margin','gap','variation','pageTime','song','beatSync','fitSong']);
 
+// The length and page count for the panel. Laying out every page is real work and the panel asks
+// three times per change (length, summary, export cap), so the last answer is kept while nothing
+// that affects the layout has changed.
+let measured = { key: null, set: null, song: null, value: null };
 function measure(set, P){
+  const key = [...LAYOUT_KEYS].map(k => k === 'song' ? '' : P[k]).join('|') + '|' + P.order + '|' + set.map(im => im.level || 0).join('');
+  if (measured.set === set && measured.song === P.song && measured.key === key) return measured.value;
   const e = new MagazineEngine({ params: P, getSet: () => set, finite: true, seed: 1 });
-  return { pages: e.pages.length, seconds: e.duration() };
+  measured = { key, set, song: P.song, value: { pages: e.pages.length, seconds: e.duration() } };
+  return measured.value;
 }
 
 export const magazine = {
@@ -414,6 +557,10 @@ export const magazine = {
   defaults: {
     minPer: 2,            // fewest photos on a page
     maxPer: 6,            // most photos on a page
+    soloChosen: true,     // a photo gets a page to itself only when set to "the whole page"
+    smartCrop: true,      // never crop into the people in a photo (js/focus.js)
+    pageEdits: {},        // the owner's own arrangement of some pages (see editPage)
+    pageOrder: null,      // the owner's own order of the pages, as page keys (see movePage)
     pageTime: 5.5,        // seconds per page, page change included
     layouts: 'fit',       // 'original' = the theme's fixed boxes | 'fit' = sized to the photos
     variation: 1,         // re-rolls the choice of layouts
@@ -431,6 +578,8 @@ export const magazine = {
     { group: 'Pages' },
     { key: 'minPer',   label: 'Fewest photos on a page', min: 1, max: 6, step: 1, fmt: v => v, notAbove: 'maxPer' },
     { key: 'maxPer',   label: 'Most photos on a page',   min: 1, max: 6, step: 1, fmt: v => v, notBelow: 'minPer' },
+    { key: 'soloChosen', label: 'Whole pages only for photos I chose', type: 'toggle' },
+    { key: 'smartCrop', label: 'Never crop into people', type: 'toggle' },
     { key: 'pageTime', label: 'Time per page',           min: 2, max: 12, step: 0.25, fmt: v => v.toFixed(2).replace(/0$/, '') + 's' },
     { key: 'layouts',  label: 'Layouts', type: 'seg', options: [['original','Original'],['fit','Fit photos']] },
     { key: 'variation', label: 'Layout variation', min: 1, max: 30, step: 1, fmt: v => '#' + v },

@@ -4,33 +4,40 @@ Photodrift turns a folder of photos into a slideshow video and exports a clean M
 It has several **styles** (ways of making the slideshow), picked at the top of the panel:
 Drift (the original slow parallax backdrop) and Magazine (collage pages, modelled on the
 Magazine theme in Apple Photos). **It runs 100% in the browser**: no server, no uploads.
-MP4 encoding happens locally via ffmpeg.wasm.
+MP4 encoding happens locally: the browser's own encoders (WebCodecs) when it has them, ffmpeg.wasm otherwise.
 
 ## How it works
 - Live preview and the MP4 export share the SAME canvas draw code (the style's engine), so
   the preview is exactly what gets encoded (WYSIWYG). Internal resolution is 1920×1080;
   the canvas is CSS-scaled to fit.
-- Export draws every frame offline to an offscreen canvas, writes JPEGs into
-  ffmpeg.wasm's virtual FS, then encodes H.264 — frame-perfect, not a real-time capture.
-- Uses the SINGLE-THREADED ffmpeg core (`@ffmpeg/core`, UMD from CDN) on purpose: no
+- Export draws every frame offline to an offscreen canvas: frame-perfect, not a real-time capture.
+  Fast path (`renderFast`): each frame goes to WebCodecs `VideoEncoder` and into an MP4 through the
+  vendored `mp4-muxer`. Fallback (`renderSlow`): JPEGs into ffmpeg.wasm's virtual FS, then H.264.
+  Keep both working; `params.slowExport = true` forces the fallback for a test.
+- The fallback uses the SINGLE-THREADED ffmpeg core (`@ffmpeg/core`, UMD from CDN) on purpose: no
   SharedArrayBuffer, so no COOP/COEP headers needed → works on plain GitHub Pages.
 
 ## File map
 - `index.html`: shell; loads the vendored ffmpeg.wasm shim (`window.FFmpegWASM`)
-- `css/styles.css`: styling (dark cinematic; Instrument Serif + DM Mono + Bricolage Grotesque)
+- `css/styles.css`: styling (the same quiet dark look as UpdateHub; Bricolage Grotesque is loaded only for the title drawn on the canvas)
 - `js/config.js`: `LOGW/LOGH`, the settings every style shares (`order`, `fps`), `placeholderSet()`
 - `js/draw.js`: helpers the styles share (seeded RNG, rounded rect, cover-fit drawing with zoom, easing)
 - `js/photoinfo.js`: `exifTime()`, `colourSignature()`, `lookDistance()`, `groupPhotos()` (moments by time, then scenes by look inside each moment)
 - `js/beats.js`: `analyseSong(arrayBuffer)` -> `{ duration, bpm, period, beats, bar }` (onset curve, autocorrelation tempo, dynamic-programming beat tracker)
 - `js/styles/index.js`: the `STYLES` list
 - `js/styles/drift.js`, `js/styles/magazine.js`: one style each
-- `js/render.js`: `renderMP4(style, params, getSet, onProgress)` ffmpeg.wasm export + `cancelRender()`
+- `js/host.js`: optional hand-off from another app on the same origin (`?host=<url>`): `readHost()`, `photoLoaders()`, `saveToHost()`
+- `docs/ARCHITECTURE.md`: **read before changing behaviour**: a state diagram for every part (page state, loading, order, emphasis, playback, music, style interface, export, host mode) and the known sharp edges
+- `js/render.js`: `renderMP4(style, params, getSet, onProgress, songs)` (WebCodecs export with an ffmpeg.wasm fallback), `exportKind()`, `cancelRender()`
+- `vendor/mp4-muxer/`: the MP4 writer for the fast export (MIT, version in its file header)
+- `js/focus.js`: `findFocus(img)` -> `{ keep, must }` (the people in a photo), and the crop arithmetic that uses it: `fitBox`, `paperLeft`, `focusPan`
+- `vendor/mediapipe/`: MediaPipe Tasks Vision 1.4.0 (Apache-2.0) and the two models `focus.js` runs, about 27 MB, loaded only when photos are analysed
 - `js/app.js`: style picker, preview loop, control generation, drag-reorder thumbnails, export wiring
 - `.github/workflows/deploy.yml`: GitHub Pages auto-deploy on push to `main`
 
 ## Adding a style
 A style is one module exporting an object, listed in `js/styles/index.js`:
-`{ id, name, blurb, defaults, controls, featureHint, create(opts), estimate(set, P), summary(set, P), cap(set, P), seed? }`.
+`{ id, name, blurb, defaults, controls, levels, create(opts), estimate(set, P), summary(set, P), cap(set, P), seed? }`.
 - `create({ params, getSet, finite, seed })` returns an engine with `reset()`, `step(dt)`,
   `draw(ctx)`, `allDone()`, `refresh()`, `rebuildOrder()`, `onParam(key)` and `status()` (short
   HTML for the readout under the preview). `finite` is true for export: play once, then `allDone()`.
@@ -63,15 +70,35 @@ variation. Page shapes are the `SHAPES` trees; add a shape there and both layout
   real photos before changing the weights or the threshold.
 - `level`: 0 plain, 1 biggest spot, 2 half page, 3 full page. A style lists what it supports in
   `levels` (the ★ cycles through them); `featured` is kept as `level > 0` for Drift.
+- Magazine's `soloChosen` (on by default) is a pass at the end of the grouping in `build()`: a photo alone on a
+  page that was not set to level 3 is merged into a neighbouring page. One plain photo between two
+  chosen whole-page photos is the case it cannot fix.
 - Magazine's `build()` turns the page where `breakScore` is highest (a change of moment, then
   a change of scene, then look) and `together()` charges for mixing moments or scenes on a page.
-- A song lives in `app.js` (`song`: bytes for the export, an `<audio>` for the preview) and
-  its analysis is the shared param `song`. Magazine's `schedule()` sets `starts[]` from the
+- Songs live in `app.js` (`songs`, a list played one after another: bytes for the export, an `<audio>`
+  each for the preview). `track()` makes the shared param `song` from them: the total `duration` and
+  `parts` (each song's analysis plus `start` and `length`). Change the list only through `loadSong`,
+  `removeSong`, `moveSongUp`, which call `musicChanged()`.
+- The owner's arrangement of a page is the Magazine param `pageEdits` (see "The steps, the strip and
+  arranging a page" in the architecture notes). In `build()` keep the natural shape search running
+  before a forced layout, or every later page reshuffles.
+- A host can keep a project's work (`projectState` / `restoreState` in `app.js`, `state` and `remember` in the
+  manifest). Anything new the owner decides per project belongs in `projectState`, by photo file name.
+- The page has five steps (Style, Photos, Pages, Music, Look) as panes; `redraw()` is the one way to repaint
+  when not playing. Magazine's `schedule()` sets `starts[]` from the
   beats when `beatSync` is on; `fitSong` stretches the show to the song. The preview audio is
   slaved to `sim.t` when the engine has one.
 - The beat tracker was checked against four songs with known tempos (within 1 BPM, or exactly
   half for one fast song, which is fine for page changes). If you change it, re-check tempo
   and the spread of beat spacing on real songs.
+
+## Host mode (how UpdateHub uses this page)
+- The owner's video hub (a separate local app, UpdateHub) shows this page in an iframe with
+  `?style=magazine&host=<its manifest url>`. `host.js` loads the photos and the song the manifest
+  lists and posts the exported MP4 back. The manifest format is at the top of `host.js`.
+- Photodrift must stay generic about it: no host names in the code, same-origin URLs only, and with no
+  `?host` it behaves exactly as the public page. Do not add anything that needs a server.
+- `levels` (in a style) lists what the ★ cycles through; `seed` makes the export match the preview.
 
 ## Conventions
 - Vanilla ES modules, no build step, no framework. Keep it that way unless asked.
@@ -89,12 +116,12 @@ variation. Page shapes are the `SHAPES` trees; add a shape there and both layout
 - Deploy: push to `main`; in GitHub repo Settings → Pages set Source = "GitHub Actions".
 
 ## Known caveats
-- First export downloads the ~25 MB ffmpeg engine (cached after).
-- All frames sit in memory during encode, so very long clips can hit WASM's memory
-  ceiling. Mitigate with a lower frame rate (Export) or shorter clips.
+- Only in the fallback export: the first one downloads the ~30 MB ffmpeg engine (cached after), and
+  all frames sit in memory during encode, so very long clips can hit WASM's memory ceiling.
+- Photos are shrunk to 2560 px on load (`readPhoto`); the look signature is taken from the full
+  picture first. Do not move the signature after the shrink without re-checking the grouping.
 
 ## Likely next tasks
-- Initialize git, push to a new GitHub repo, enable Pages (Actions source).
+- The sharp edges listed at the end of `docs/ARCHITECTURE.md` (export cancel and memory, URL clean-up).
 - Optional: hero/landing section above the tool, favicon + social share image, demo GIF.
-- Optional speed-up: switch `render.js` to `@ffmpeg/core-mt` + add `coi-serviceworker`
-  for cross-origin isolation (see README "faster exports").
+- Optional: move photo loading to a worker (`OffscreenCanvas`) to get the load time back down.

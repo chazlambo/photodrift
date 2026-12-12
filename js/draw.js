@@ -1,3 +1,4 @@
+import { focusPan } from './focus.js';
 // Drawing helpers shared by every style.
 
 // Small seedable RNG so a preview or export is reproducible.
@@ -59,7 +60,9 @@ export function drawItem(ctx,item,x,y,w,h,zoom = 1,panX = 0,panY = 0){
     ctx.fillText(String(item.n).padStart(2,'0'), x + w/2, y + h/2);
     ctx.restore();
   } else if (item.imgEl){
-    drawCover(ctx, item.imgEl, x,y,w,h, zoom,panX,panY);
+    // a photo that has been looked at (js/focus.js) is cropped around its people, not its middle
+    const pan = focusPan(item, w / h, zoom);
+    drawCover(ctx, item.imgEl, x,y,w,h, zoom, pan ? pan[0] : panX, pan ? pan[1] : panY);
   }
 }
 

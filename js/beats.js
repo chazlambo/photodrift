@@ -33,7 +33,12 @@ export async function analyseSong(arrayBuffer){
     for (let i = ph; i < frames.length; i += 4){ s += low[frames[i]] || 0; c++; }
     if (c && s / c > best){ best = s / c; bar = ph; }
   }
-  return { duration: audio.duration, bpm: 60 * fps / period, period: period / fps, beats, bar };
+  // where the sound really stops: a file often ends in a second or two of silence, which would be a hole
+  // before the next song
+  let last = n - 1;
+  while (last > 0 && Math.abs(mono[last]) < 0.004) last--;
+  const end = Math.min(audio.duration, last / sr + 0.25);
+  return { duration: audio.duration, end, bpm: 60 * fps / period, period: period / fps, beats, bar };
 }
 
 // Loudness per hop for the whole signal and for the bass (one-pole low-pass at

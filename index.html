@@ -7,7 +7,7 @@
 <meta name="description" content="Turn a folder of photos into a slideshow video: a slow drifting backdrop or magazine-style collage pages. Runs entirely in your browser; nothing is uploaded.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="./css/styles.css">
 
 <!-- @ffmpeg/ffmpeg shim, vendored locally (vendor/ffmpeg/). Sets window.FFmpegWASM.
@@ -20,6 +20,22 @@
 </head>
 <body>
 <div class="app" id="app">
+  <header class="bar">
+    <span class="brand">Photo<em>drift</em></span>
+    <span class="from" id="hostName"></span>
+    <span class="save" id="saveState" role="status"></span>
+    <nav class="tabs" id="tabs" aria-label="Steps">
+      <button type="button" data-tab="style" class="active"><i>1</i>Style</button>
+      <button type="button" data-tab="photos"><i>2</i>Photos</button>
+      <button type="button" data-tab="pages"><i>3</i>Pages</button>
+      <button type="button" data-tab="music"><i>4</i>Music</button>
+      <button type="button" data-tab="look"><i>5</i>Look</button>
+    </nav>
+    <span class="total"><b id="durBig">—</b> <span id="durSub"></span></span>
+    <a id="dlLink" class="dl-link" hidden download="photodrift.mp4">Download again</a>
+    <button id="renderBtn" class="go" type="button">Export MP4</button>
+  </header>
+
   <div class="stage-wrap" id="stageWrap">
     <div class="stage-frame" id="frame">
       <canvas id="stage" width="1920" height="1080"></canvas>
@@ -32,87 +48,134 @@
         </div>
       </div>
     </div>
-    <div class="stage-toolbar">
-      <button class="tbtn" id="playBtn" title="Play / Pause">
-        <svg id="playIcon" viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
-      </button>
-      <button class="tbtn" id="restartBtn" title="Restart">
-        <svg viewBox="0 0 24 24"><path d="M12 5V1L7 6l5 5V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>
-      </button>
-      <button class="tbtn" id="presentBtn" title="Presentation mode (hide UI)">
-        <svg viewBox="0 0 24 24"><path d="M3 5h18v14H3zM5 7v10h14V7z"/></svg>
-      </button>
-      <div class="readout"><span id="liveStatus"></span> · <b id="imgCount">0</b> imgs</div>
+    <div class="under" id="under">
+      <div class="transport">
+        <button class="tbtn" id="playBtn" title="Play or pause (Space)" aria-label="Play or pause">
+          <svg id="playIcon" viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+        </button>
+        <button class="tbtn" id="restartBtn" title="Back to the start" aria-label="Back to the start">
+          <svg viewBox="0 0 24 24"><path d="M12 5V1L7 6l5 5V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>
+        </button>
+        <span class="clock" id="clock"></span>
+        <span class="status" id="liveStatus"></span>
+        <span class="status" hidden><b id="imgCount">0</b></span>
+        <span class="grow"></span>
+        <button class="textbtn" id="presentBtn" title="Only the picture, full window. Esc to come back.">Full window</button>
+      </div>
+      <!-- every page across the length of the show, and the songs under them (Magazine) -->
+      <div class="strip" id="strip" hidden title="Click to jump to that point">
+        <div class="strip-pages" id="stripPages"></div>
+        <div class="strip-songs" id="stripSongs"></div>
+        <div class="strip-head" id="stripHead"></div>
+      </div>
     </div>
   </div>
 
   <aside class="panel">
-    <div class="panel-head">
-      <h1>Photo<em>drift</em></h1>
-      <p>Load photos, pick a style, export a clean MP4. Everything runs in your browser — nothing is uploaded.</p>
-    </div>
-
-    <div class="styles-wrap">
-      <span class="seg-label">Style</span>
+    <!-- 1 · Style: chosen first, because the pages, the featured sizes and the beat all depend on it -->
+    <section class="pane" data-pane="style">
+      <h1>Which kind of slideshow?</h1>
       <div class="styles" id="styles"><!-- cards injected by app.js from js/styles/ --></div>
-    </div>
+      <p class="note">Choose one to start. You can come back and switch; each style keeps its own settings, and pages you arranged stay with Magazine.</p>
+    </section>
 
-    <div class="drop" id="drop">
-      <strong>Drop photos here</strong>
-      <span>or click to choose — placeholders until then</span>
-      <input type="file" id="fileInput" accept="image/*" multiple hidden>
-    </div>
-
-    <div class="thumbs-wrap" id="thumbsWrap" hidden>
-      <span class="seg-label">Order</span>
-      <div class="seg wide" id="orderSeg">
-        <button data-order="time" class="active" title="Photos taken together stay together, in the order they happened">By time</button>
-        <button data-order="moments" title="Photos taken together stay together, but the moments come in a random order">Moments mixed</button>
-        <button data-order="shuffle" title="Every photo in a random place">Shuffle</button>
-        <button data-order="manual" title="Your own order: drag the photos">My order</button>
+    <!-- 2 · Photos -->
+    <section class="pane" data-pane="photos" hidden>
+      <div class="host-box" id="hostBox" hidden><span id="hostNote"></span></div>
+      <div class="drop" id="drop">
+        <strong>Drop photos here</strong>
+        <span>or click to choose. Nothing is uploaded; it all stays in this browser.</span>
+        <input type="file" id="fileInput" accept="image/*" multiple hidden>
       </div>
-      <p class="note" id="orderNote"></p>
-      <div class="thumbs" id="thumbs"></div>
-      <p class="note" id="levelNote"></p>
-    </div>
-
-    <div class="duration-box">
-      <div class="lab">Estimated video length</div>
-      <div class="big" id="durBig">—</div>
-      <div class="sub" id="durSub"></div>
-      <button id="renderBtn" class="renderbtn">● Export MP4</button>
-      <div class="render-note" id="renderNote">renders frame-by-frame in your browser</div>
-      <a id="dlLink" class="dl-link" hidden download="photodrift.mp4">Download again ↓</a>
-    </div>
-
-    <div class="music-box">
-      <span class="seg-label">Music</span>
-      <div id="songNone">
-        <button type="button" class="ghostbtn" id="songBtn">Add a song</button>
-        <input type="file" id="songInput" accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg" hidden>
-        <p class="note">Plays with the preview, and pages can change on its beat.</p>
+      <p class="note" id="focusNote" hidden></p>
+      <div class="thumbs-wrap" id="thumbsWrap" hidden>
+        <h2>Order</h2>
+        <div class="seg wide" id="orderSeg">
+          <button data-order="time" class="active" title="Photos taken together stay together, in the order they happened">By time</button>
+          <button data-order="moments" title="Photos taken together stay together, but the moments come in a random order">Moments mixed</button>
+          <button data-order="shuffle" title="Every photo in a random place">Shuffle</button>
+          <button data-order="manual" title="Your own order: drag the photos">My order</button>
+        </div>
+        <p class="note" id="orderNote"></p>
+        <h2>Photos to feature</h2>
+        <button class="btn wide" id="viewAll" title="See each photo large and choose which to feature">Look through the photos large</button>
+        <div class="thumbs" id="thumbs"></div>
+        <p class="note" id="levelNote"></p>
       </div>
-      <div id="songHave" hidden>
-        <div class="song-row"><div class="song-text"><b id="songName"></b><span id="songInfo"></span></div><button type="button" class="ghostbtn small" id="songRemove">Remove</button></div>
+    </section>
+
+    <!-- 2 · Pages -->
+    <section class="pane" data-pane="pages" hidden>
+      <div id="pagesNone" class="callout" hidden>
+        <p>Pages belong to the Magazine style. The Drift style has no pages to arrange.</p>
+        <button class="btn" id="toMagazine" type="button">Switch to Magazine</button>
+      </div>
+      <div id="pagesBody">
+        <div class="pagehead">
+          <h1 id="pageTitle">Page 1</h1>
+          <button class="btn icon" id="pagePrev" type="button" aria-label="Previous page" title="Previous page (←)">‹</button>
+          <button class="btn icon" id="pageNext" type="button" aria-label="Next page" title="Next page (→)">›</button>
+        </div>
+        <div class="callout" id="pageHint"></div>
+        <div class="btnrow">
+          <button class="btn" id="pageLayout" type="button" title="Keep these photos on this page, in another arrangement">Try another layout</button>
+          <button class="btn" id="pageUndo" type="button" title="Put this page back the way it was made">Undo my changes</button>
+        </div>
+        <div class="btnrow">
+          <button class="btn" id="pageEarlier" type="button" title="Show this page one place earlier">Move page earlier</button>
+          <button class="btn" id="pageLater" type="button" title="Show this page one place later">Move page later</button>
+        </div>
+        <button class="textbtn" id="pageOrderUndo" type="button" hidden>Put the pages back in their own order</button>
+        <h2>All pages <span class="plain">drag one onto another to move it</span></h2>
+        <div class="minis" id="pageMinis"></div>
+      </div>
+    </section>
+
+    <!-- 3 · Music -->
+    <section class="pane" data-pane="music" hidden>
+      <h1>Music</h1>
+      <div class="songs" id="songList"></div>
+      <div class="hostpick" id="hostPick" hidden>
+        <select class="host-songs" id="hostSongs" aria-label="Add a song from this project"></select>
+        <input class="textin" id="hostFind" type="search" placeholder="Or search all your music by song or artist" aria-label="Search all your music">
+        <div class="picklist" id="hostFound"></div>
+        <div id="hostGroups"></div>
+        <p class="note" id="hostBusy" hidden></p>
+      </div>
+      <button type="button" class="btn dashed wide" id="songBtn">+ Add a song from a file</button>
+      <input type="file" id="songInput" accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg" hidden>
+      <div class="callout" id="coverNote">Songs play one after another with the preview, and pages can change on the beat.</div>
+      <div id="songOptions" hidden>
         <div id="syncRows">
           <label class="checkrow"><input type="checkbox" id="beatSync" checked> Change pages on the beat</label>
-          <label class="checkrow"><input type="checkbox" id="fitSong"> Make the show as long as the song</label>
+          <label class="checkrow"><input type="checkbox" id="fitSong"> Make the show as long as the music</label>
         </div>
-        <label class="checkrow"><input type="checkbox" id="songInFile" checked> Put the song in the MP4</label>
+        <label class="checkrow"><input type="checkbox" id="songInFile" checked> Put the music in the MP4</label>
       </div>
-    </div>
+    </section>
 
-    <div class="controls" id="controls"><!-- sliders injected by app.js --></div>
-
-    <div class="hint">
-      <b>Tip:</b> press <b>Space</b> to play/pause and the screen icon for a clean full-frame view.
-      First export downloads the ~25&nbsp;MB ffmpeg engine, then encodes locally.
-    </div>
+    <!-- 4 · Look -->
+    <section class="pane" data-pane="look" hidden>
+      <div class="controls" id="controls"><!-- sliders injected by app.js --></div>
+      <p class="note">The first export on a browser without fast video encoding downloads a 25&nbsp;MB engine, then encodes here.</p>
+    </section>
   </aside>
 </div>
 
-<footer class="build-version" id="buildVersion">build 15 · 2026-12-10 · moments-emphasis-music</footer>
+<footer class="build-version" id="buildVersion">build 18 · 2026-12-11 · crops-around-people</footer>
 
+<div class="viewer" id="viewer" hidden tabindex="-1" role="dialog" aria-label="Look through the photos">
+  <div class="viewer-top"><span id="viewerCount"></span>
+    <div class="seg" id="viewerLevels"></div>
+    <button class="viewer-btn" id="viewerFeatured" title="Jump to the next featured photo (F)">Next featured</button>
+    <span class="viewer-keys">← → move · 0 plain · 1–3 level · S step · Esc close</span>
+    <button class="viewer-btn" id="viewerClose" aria-label="Close">Close</button></div>
+  <div class="viewer-stage" id="viewerStage">
+    <button class="viewer-arrow" id="viewerPrev" aria-label="Previous photo">‹</button>
+    <img id="viewerImg" alt="">
+    <button class="viewer-arrow" id="viewerNext" aria-label="Next photo">›</button>
+  </div>
+</div>
 <script type="module" src="./js/app.js"></script>
 </body>
 </html>
